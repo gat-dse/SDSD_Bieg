@@ -1740,6 +1740,31 @@ class SupStrucTCC(Section): #takes the geometric parameters of the TCC cross-sec
         )
     
 class TCC(SupStrucTCC):
+    # ------------------------------------------------------------------------------------------------------------------
+    # LIGNUM-VERGLEICH (Lignum Holzbautabellen HBT, S. 78-79 "Holz-Beton-Verbundquerschnitte"), Analyse 2026-11-26
+    # ------------------------------------------------------------------------------------------------------------------
+    # Uebereinstimmend mit Lignum HBT:
+    #   - mitwirkende Breite b_eff (SIA 262.19/262.20)                          -> SupStrucTCC.calc_beff
+    #   - K_ser fuer GZG, K_u = 2/3*K_ser fuer GZT                              -> calc_gamma
+    #   - gamma-Faktor, a1/a2, I_y,ef (gamma-Verfahren)                         -> calc_gamma, calc_EIeff
+    #   - Betonrandspannung sigma_m,1,d <= f_cd                                 -> calc_mu
+    #   - max. Holzschubspannung tau_max,2,d <= f_v,d                           -> calc_vu
+    #   - Nachweis im Anfangs- (t=0) und Endzustand (t=inf)                     -> calc_mu, calc_vu, Member1D
+    # Abweichungen / fehlende Nachweise (Details siehe Kommentare in den Methoden):
+    #   1. [FEHLT] Nachweis der Verbindungsmittel F_Ed <= F_Rd                  -> Vorschlag nach calc_vu
+    #   2. [UNSICHER] Holz: nur Randspannung <= f_md statt Interaktion Zug+Biegung (SIA 265-5.6.7) -> calc_mu
+    #   3. [FEHLT] Belastungsgeschichte / Bauphase: Frischbeton wird von Holz allein getragen, danach
+    #      Verbundquerschnitt; Spannungen beider Phasen sind zu ueberlagern (Lignum S. 79 "Tragsicherheitsnachweis").
+    #      VORSCHLAG: Parameter `propped` (unterstuetzt ja/nein). Falls nicht unterstuetzt: Spannungen aus
+    #      g_Beton+Schalung am Holzquerschnitt allein (sigma = M/W_w) berechnen und zu den Verbundspannungen addieren;
+    #      dafuer muss der Nachweis von "Widerstand Mu" auf "Spannungsnachweis mit Lastanteilen" umgestellt werden.
+    #   4. [FEHLT] Betonzug an Plattenunterseite (sigma_f,c,1,d - sigma_m-Anteil) wird nicht geprueft -> calc_mu
+    #   5. [FRAGWUERDIG] Mu[0] wird auf max(Verbund, m_c,min, m_r der Betonplatte) angehoben -> calc_mu
+    #   6. [ANDERS] E-Modul Beton ueber E_cm/(1+psi*phi) statt Lignum-Naeherung (k_E*fcm^(1/3), /3 langzeit,
+    #      /2 Schwinden). Detaillierter, aber Schwinden ist nicht beruecksichtigt -> calc_gamma
+    #   7. [NICHT ABGEBILDET] Querschnittsschwaechung durch Verbindungsmittel (Lignum: verbindungsmittelspezifisch)
+    #   8. [NICHT ABGEBILDET] abgestufter Verbinderabstand s_ef = 0.75*s_min + 0.25*s_max (265.62) -> __init__
+    # ------------------------------------------------------------------------------------------------------------------
     def __init__(self, concrete_type, rebar_type, wood_type, connector_type, s, a_ribs, h_c, h_w, b_w, d, l0, xi=0.02, ):
         section_type = "tcc"
         super().__init__(section_type, a_ribs, h_c, h_w, b_w, d, l0)
@@ -1750,6 +1775,10 @@ class TCC(SupStrucTCC):
         self.qs_class_n, self.qs_class_p = [3, 3] 
 
         self.s = s  # spacing of connectors [m]
+        # LIGNUM-VERGLEICH: konstanter Abstand s. Lignum erlaubt bei Abstufung entlang der Querkraftlinie
+        # (s_max <= 4*s_min) den wirksamen Abstand s_ef = 0.75*s_min + 0.25*s_max (SIA 265.62).
+        # VORSCHLAG: optional s_min/s_max als Input und self.s = 0.75*s_min + 0.25*s_max fuer gamma verwenden;
+        # fuer den Verbindernachweis am Auflager dann s_min verwenden.
         self.gamma_ULS, self.gamma_SLS, self.psi_ULS, self.psi_SLS = self.calc_gamma()
         self.EI_ULS, self.EI_SLS, self.a_ULS, self.a_SLS = self.calc_EIeff()
         self.Mu = self.calc_mu() #Nm/m'
@@ -1825,9 +1854,16 @@ class TCC(SupStrucTCC):
         psi_SLS = np.zeros((2, 3)) # Rows: 0 for t=0, 1 for t=inf; Columns: 0 for concrete, 1 for wood, 2 for connector
 
         # All psi at t=0 are 1
+        # LIGNUM-VERGLEICH: Kommentar oben ist falsch, im Code ist psi(t=0) = 0 (kein Kriechen bei t=0) -> Code korrekt.
         psi_ULS[0, :] = 0
         psi_SLS[0, :] = 0
 
+        # LIGNUM-VERGLEICH: gamma = 1/(1 + pi^2*E1*A1*s/(l^2*K)) wie Lignum S. 78; K_u = 2/3*K_ser fuer GZT,
+        # K_ser fuer GZG wie Lignum S. 78 "Annahmen". OK.
+        # Lignum verwendet vereinfacht E_c,eff = k_E*fcm^(1/3) (kurzzeitig), /3 (langzeitig), /2 (Schwinden).
+        # Hier: E_cm/(1+psi*phi) mit interpoliertem psi -> detaillierter, aber Schwinden wird nicht erfasst.
+        # VORSCHLAG: Schwinden des Betons als zusaetzlichen Lastfall (Zwangsnormalkraft im Verbund) beruecksichtigen
+        # oder bewusst vernachlaessigen und hier dokumentieren.
         # t_0
         gamma_ULS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * 2/3 * self.l0**2))
         gamma_SLS[0] = 1 / (1 + np.pi**2 * self.concrete_type.Ecm * self.A_c * self.s / (self.connector_type.K_ser * self.l0**2))
@@ -1866,6 +1902,9 @@ class TCC(SupStrucTCC):
     
     
     def calc_EIeff(self):
+        # LIGNUM-VERGLEICH: a2 = gamma*E1*A1*h_bar/(gamma*E1*A1 + E2*A2), a1 = h_bar - a2 mit h_bar = h1/2 + d + h2/2
+        # wie Lignum S. 78. EI_eff = Ec*(I_c + gamma*A_c*a1^2) + Ew*(I_w + A_w*a2^2) ist algebraisch identisch mit
+        # Lignum E2*I_y,ef = E1*I1 + E2*I2 + gamma*E1*A1*a1*h_bar (da E2*A2*a2 = gamma*E1*A1*a1). OK.
         # Initialize arrays for effective stiffness at ULS and SLS
         EI_ULS = np.zeros(2) #EI_ULS[0] for t=0, EI_ULS[1] for t=inf
         EI_SLS = np.zeros(2) #EI_SLS[0] for t=0, EI_SLS[1] for t=inf
@@ -1917,8 +1956,28 @@ class TCC(SupStrucTCC):
         # k_mod to account for wood stiffness reduction due to load duration EN1995-1-1 (same as eta_t in SIA 265)
         k_mod = 1
 
+        # LIGNUM-VERGLEICH zu k_mod: auf Lignum S. 78-79 nicht erwaehnt; Abminderung der Holzfestigkeit fuer
+        # Lastdauer bei t=inf ist aber plausibel (SIA 265 eta_t). Fix auf Lastdauerklasse 3 gesetzt.
+
+        # LIGNUM-VERGLEICH Beton: sigma_m,1,d = M/I_y,ef * E1/E2 * (gamma*a1 + h1/2) <= f_cd wie Lignum S. 78. OK.
+        #   [FEHLT] Betonzug an der Plattenunterseite: sigma_unten = M/I_y,ef * E1/E2 * (gamma*a1 - h1/2).
+        #   Ist dieser Wert < 0 (Zug, d.h. Nulllinie im Beton), ist der Querschnitt gerissen und das gamma-Verfahren
+        #   mit vollem A_c nicht mehr gueltig.
+        #   VORSCHLAG: Bedingung gamma*a1 >= h1/2 pruefen (Platte ueberdrueckt) bzw. Zugspannung <= f_ctd begrenzen,
+        #   sonst Warnung ausgeben oder Querschnitt als ungueltig markieren.
+        #
+        # LIGNUM-VERGLEICH Holz: Lignum (SIA 265-5.6.7) verlangt Interaktion Zug + Biegung:
+        #   (sigma_m,2,d - sigma_f,t,2,d)/f_m,2,d + sigma_f,t,2,d/f_t,0,d <= 1
+        #   mit sigma_m,2,d = M/I_y,ef*(a2 + h2/2) (Randspannung) und sigma_f,t,2,d = M/I_y,ef*a2 (Schwerpunktspannung).
+        #   [UNSICHER] Im Code wird nur die gesamte Randspannung M/I*(a2 + h2/2) <= f_md geprueft. Da f_t,0 < f_m,
+        #   wird der Normalkraftanteil ueberschaetzt tragfaehig -> Mu zu gross.
+        #   VORSCHLAG: Holzanteil ersetzen durch (beides pro M=1 linear, daher Mu direkt aufloesbar):
+        #     Ew_i = self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.phi)
+        #     s_t = Ew_i/self.EI_ULS[i] * self.a_ULS[i,1]        # sigma_f,t,2 fuer M = 1 [1/m^3]
+        #     s_m = Ew_i/self.EI_ULS[i] * self.h_w/2             # Biegeanteil (sigma_m,2 - sigma_f,t,2) fuer M = 1
+        #     mu_wood = 1 / (s_m/(fmd*k_mod) + s_t/(self.wood_type.ft0d*k_mod))   # ft0d muss in Materialklasse ergaenzt werden
         # Calculate m_u at ULS for t=0, t=inf in [Nm/m']
-        for i in range(2): 
+        for i in range(2):
             if i == 1: #t=inf, apply k_mod for wood stiffness reduction
                 k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
             mu[i] = min(fcd * self.EI_ULS[i] / (self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.concrete_type.phi))*1/(self.gamma_ULS[i]*self.a_ULS[i,0]+self.h_c/2), #concrete edge stress in Nm/m'
@@ -1931,6 +1990,12 @@ class TCC(SupStrucTCC):
         m_cmin = A_s * self.rebar_type.fsd * (d - A_s * self.rebar_type.fsd / (2 * self.b_ceff * fcd))
         mr = self.b_ceff * self.h_c ** 2 / 6 * 1.3 * self.concrete_type.fctm  #cracking moment
 
+        # LIGNUM-VERGLEICH: [FRAGWUERDIG] in Lignum nicht vorgesehen. Hier wird der Widerstand des Verbundquerschnitts
+        # durch den Biegewiderstand der Betonplatte allein (Mindestbewehrung bzw. Rissmoment) ersetzt, falls dieser
+        # groesser ist. Das ist mechanisch nicht dasselbe System (Platte allein ueber b_ceff vs. Verbundtraeger) und
+        # kann ungenuegende Verbundquerschnitte verdecken.
+        # VORSCHLAG: Zeile entfernen oder begruenden; falls sie Konvergenzprobleme der Optimierung abfangen soll,
+        # stattdessen den Querschnitt als ungueltig markieren.
         mu[0] = max(mu[0], max(m_cmin/self.a_ribs, mr/self.a_ribs)) #ensure that the moment resistance is at least as high as the cracking moment and the moment resistance of the minimal reinforced concrete section, divide by a_ribs to get per m of total width
         
         return mu
@@ -1950,12 +2015,63 @@ class TCC(SupStrucTCC):
         for i in range(2): 
             if i == 1: #t=inf, apply k_mod for wood stiffness reduction
                 k_mod = 0.6 # for load duration class 3 (long-term load) according to EN1995-1-1, Table 3.1
+            # LIGNUM-VERGLEICH: tau_max,2,d = V/(2*I_y,ef)*(a2 + h2/2)^2 <= f_v,d (SIA 265.23) wie Lignum S. 79,
+            # hier nach V aufgeloest. OK. Querschnittsschwaechung durch Verbinder (z.B. Kerven) wird nicht erfasst.
             vu[i] = (2*fvd * k_mod * self.EI_ULS[i] / (self.wood_type.Emmean/(1+self.psi_ULS[i,1]*self.wood_type.phi))*1/(self.a_ULS[i,1]+self.h_w/2)**2) #N/m'
 
         return vu
+
+    # LIGNUM-VERGLEICH: [FEHLT] Nachweis der Verbindungsmittel (Lignum S. 79 "Beanspruchung der Verbindungsmittel"):
+    #   F_Ed = V_Ed/I_y,ef * E1/E2 * gamma * A1 * a1 * s  <=  F_Rd
+    # Bei HBV oft massgebend (v.a. bei grossem s). Ohne diesen Nachweis wird Vu ueberschaetzt.
+    # VORSCHLAG: analog zu calc_vu einen Querkraftwiderstand aus dem Verbinder berechnen und in Vu als Minimum
+    # beruecksichtigen (Vu[i] = min(Vu_Holz[i], Vu_Verbinder[i])):
+    #
+    # def calc_vu_connector(self):
+    #     vu = np.zeros(2)
+    #     for i in range(2):
+    #         Ec_i = self.concrete_type.Ecm/(1+self.psi_ULS[i,0]*self.concrete_type.phi)
+    #         # Verbinderkraft fuer V = 1 N/m'. Pro Rippe: V_Rippe = V*a_ribs und EI_Rippe = EI_ULS*a_ribs,
+    #         # a_ribs kuerzt sich heraus -> F = V * Ec*gamma*A_c*a1*s / EI_ULS
+    #         f_per_v = Ec_i*self.gamma_ULS[i]*self.A_c*self.a_ULS[i,0]*self.s / self.EI_ULS[i]
+    #         vu[i] = self.connector_type.F_Rd / f_per_v       # F_Rd [N] muss in der Verbinderklasse ergaenzt werden
+    #     return vu
+    #
+    # Hinweis: Lignum laesst eine gleichmaessige Schubkraftverteilung ohne Reduktion fuer hintereinander angeordnete
+    # Verbinder zu; Kraftumlagerung nur bei duktilen Verbindern.
     
+    # ------------------------------------------------------------------------------------------------------------------
+    # LIGNUM-3.1-VERGLEICH BRAND (Lignum 3.1 "Feuerwiderstandsbemessung - Bauteile und Verbindungen", Kap. 3.2/3.3 und
+    # Anhang A.4 "Bemessung von HBV-Decken bis 90 Minuten", S. 84-86), Analyse 2026-11-26
+    # ------------------------------------------------------------------------------------------------------------------
+    # Ablauf im Code: Nullstelle t von fire_minimizer(t) = q_zul,fi(t) - q_d,fi im Bereich 0...t_max_limit.
+    # Uebereinstimmend mit Lignum 3.1:
+    #   - Einwirkung E_d,fi = {G_k, psi2*Q_k} (SIA 260, Lignum Kap. 3.2.2)                -> fire_minimizer
+    #   - ideeller Restquerschnitt d_ef = beta_n*t + d_red, d_red = 7 mm (Kap. 3.3)         -> remaining_section
+    #   - Schnittgroessen mit gamma-Verfahren am Restquerschnitt (A.4.6)                     -> remaining_section
+    #   - Abminderung K_ser mit k_mod,fi nach Abb. A46-1, Kerve ohne Abminderung (A.4.6)     -> remaining_section
+    #   - Holz Biegung/Schub mit R_d,fi ~ 1.8*R_d am Restquerschnitt (Kap. 3.2.1, A.4.7)     -> fire_minimizer
+    # Abweichungen / fehlende Nachweise:
+    #   1. [UNSICHER] Faktor 1.8 wird auch auf den Betonanteil von Mu angewendet (1.8*f_cd ~ 1.2*f_ck).
+    #      Lignum A.4.7 (A4): sigma_m,1,d,fi <= f_c,k (Faktor 1.8 gilt nur fuer Holz)     -> fire_minimizer
+    #   2. [UNSICHER] Mu[0] enthaelt ggf. m_c,min / m_r der Betonplatte; auch diese werden mit 1.8 multipliziert
+    #   3. [FEHLT] Tragfaehigkeit der Verbundfuge im Brandfall: E_d,fi,max <= k_mod,fi*R_v,k (A5) mit k_mod,fi nach
+    #      Abb. A48-1 (Schrauben, andere Formeln als A46-1!) bzw. Kap. 3.2 am Restquerschnitt (Kerve, A.4.9)
+    #   4. [FEHLT] nur der ueberdrueckte Bereich der Betonplatte ist wirksam (A.4.6) -> nicht geprueft
+    #   5. [ZU KONSERVATIV] seitliche Ueberdeckung a am Restquerschnitt statt am Ausgangsquerschnitt -> remaining_section
+    #   6. [FEHLT] Voraussetzung untere Holzueberdeckung b >= a + 20 mm (A.4.6) nicht geprueft
+    #   7. [BUG] UnboundLocalError in fire_minimizer, Ersatzquerschnitt bei vollstaendigem Abbrand, t_max = 60 min
+    #   8. [HINWEIS] Default fire = [1,0,0,0] in Member1D ist fuer Rippendecken zu guenstig (Lignum: dreiseitig)
+    #   9. [NICHT ABGEBILDET] Tragfaehigkeit Betonplatte in Querrichtung bei R90 (ausser Netz >= K188, Ueberdeckung
+    #      30 mm, A.4.7); E/I-Kriterium (Plattendicke >= 60/80/100 mm fuer R30/60/90, A.4.4)
+    # ------------------------------------------------------------------------------------------------------------------
     @staticmethod
     def fire_resistance(member):
+        # LIGNUM-3.1-VERGLEICH: [HINWEIS] t_max_limit = 60 min, Kommentar unten spricht von 240 min. Damit kann R90 nie
+        # erreicht werden, obwohl Lignum A.4 HBV-Decken bis R90 abdeckt.
+        # VORSCHLAG: t_max_limit = 90.0 (oder als Parameter) und Kommentar anpassen.
+        # Zudem: diff_0 und diff_max werden ausserhalb des try aufgerufen -> Fehler aus fire_minimizer (siehe dort)
+        # brechen die ganze Berechnung ab.
         t_max_limit = 60.0
         
         # Check interval endpoints first
@@ -1986,12 +2102,31 @@ class TCC(SupStrucTCC):
             
         rem_sec = TCC.remaining_section(member.section, member.fire, t_val)
         
+        # LIGNUM-3.1-VERGLEICH: [BUG] qd_fire ist hier noch nicht definiert -> UnboundLocalError, sobald
+        # remaining_section None zurueckgibt.
+        # VORSCHLAG: Zeile "qd_fire = member.psi[2] * member.qk + member.gk" vor diese Abfrage verschieben.
         if rem_sec is None:
-            return -qd_fire 
-            
+            return -qd_fire
+
+        # LIGNUM-3.1-VERGLEICH: R_d,fi ~ 1.8*R_d gilt nach Lignum 3.1 Kap. 3.2.1 / SIA 265 fuer Bauteile aus Holz am
+        # ideellen Restquerschnitt (1.8 ~ gamma_M * k_fi). Fuer Holz-Biegung und Holz-Schub (Vu) daher OK.
+        # [UNSICHER] Mu[0] ist min(Betonrand, Holzrand) bzw. max(..., m_c,min, m_r). Der Faktor 1.8 erhoeht damit auch
+        # den Betonwiderstand auf 1.8*f_cd ~ 1.2*f_ck (und Bewehrung auf 1.8*f_sd > f_sk).
+        # Lignum A.4.7, Gl. (A4): sigma_m,1,d,fi <= f_c,k  (also Beton mit Faktor f_ck/f_cd ~ 1.5, nicht 1.8).
+        # VORSCHLAG: in calc_mu Beton- und Holzanteil getrennt zurueckgeben (z.B. self.Mu_concrete, self.Mu_wood) und hier
+        #   mu_fire = min(1.8 * rem_sec.Mu_wood[0], rem_sec.concrete_type.fck/rem_sec.concrete_type.fcd * rem_sec.Mu_concrete[0])
+        # rechnen; die Anhebung auf m_c,min / m_r im Brandfall nicht verwenden.
+        # [FEHLT] Verbundfuge im Brandfall (Lignum A.4.8, Gl. A5): F_Ed,fi,max <= k_mod,fi(A48-1) * R_v,k.
+        # VORSCHLAG: analog calc_vu_connector (siehe oben) vu_conn_fire = k_mod,fi,R * R_v,k / f_per_v am Restquerschnitt
+        # und vu_fire = min(vu_fire, vu_conn_fire). k_mod,fi,R nach A48-1 (a, t in mm/min):
+        #   a <= 0.6t: 0 | 0.6t < a <= 0.8t+5: (0.44a - 0.264t)/(0.2t+5) | 0.8t+5 < a <= t+28: (0.56a - 0.36t + 7.32)/(0.2t+23)
+        #   | a > t+28: 1.0
+        # Kerve (A.4.9): Nachweis nach Kap. 3.2 am ideellen Restquerschnitt (Abscheren Vorholz, Pressung Kervenflanke).
         mu_fire = 1.8 * rem_sec.Mu[0] # SIA 265 (51)
         vu_fire = 1.8 * rem_sec.Vu[0] # SIA 265 (51)
-        
+
+        # LIGNUM-3.1-VERGLEICH: E_d,fi = G_k + psi2*Q_k nach SIA 260 (Lignum Kap. 3.2.2). OK.
+        # (Alternativ erlaubt SIA 265 fuer Kat. A/B vereinfacht E_d,fi = 0.6*E_d.)
         qd_fire = member.psi[2] * member.qk + member.gk
         
         qd_fire_zul = min(mu_fire / (max(member.system.alpha_m) * member.system.l_tot ** 2),
@@ -2004,6 +2139,11 @@ class TCC(SupStrucTCC):
         # For TCC ribbed, [1,1,0,1] 
         # For TCC slab, [1,0,0,0] 
     
+        # LIGNUM-3.1-VERGLEICH: ideeller Restquerschnitt d_ef = d_char,n + d_red = beta_n*t + d_red mit d_red = 7 mm
+        # (Lignum 3.1 Kap. 3.3.1, Abb. 331-1 / 332-1), scharfkantig. OK.
+        # beta_n gemaess Abb. 332-1: 0.7 mm/min BSH, 0.8 mm/min Vollholz (Nadelholz, linear). Gilt fuer ungeschuetzte
+        # Bauteile; Mindestabmessungen bei mehrseitigem Abbrand: b >= 80/140/200 mm fuer R30/60/90, sonst beta_n erhoehen.
+        # [NICHT ABGEBILDET] Schutzzeit t_prot einer Bekleidung (t = t_fi,erf - t_prot, Kap. 3.3.3).
         # Wood charring rate (beta_n)
         dcharn = section.wood_type.burn_rate #  m/min for compatibility with other dimensions in m
         if t > 0:
@@ -2022,13 +2162,28 @@ class TCC(SupStrucTCC):
         
         # Wood has completely burned away
         # CS has to be limited, otherwise Gamma calculation will crash
+        # LIGNUM-3.1-VERGLEICH: [UNSICHER] bei vollstaendigem Abbrand wird mit einem fiktiven Holzquerschnitt
+        # 60x80 mm weitergerechnet, statt Versagen anzunehmen.
+        # VORSCHLAG: hier "return None" (-> fire_minimizer liefert negativen Wert = Versagen) oder nur die Betonplatte
+        # allein mit Bewehrung nachweisen.
         if b_w_red <= 0 or h_w_red <= 0:
             b_w_red = 0.06 # Prevent division by zero errors
             h_w_red = 0.08 # Prevent division by zero errors
 
+        # LIGNUM-3.1-VERGLEICH: k_mod,fi fuer den Verschiebungsmodul nach Lignum 3.1 Abb. A46-1 (Formeln stimmen), Kerve
+        # ohne Abminderung (A.4.6). OK.
+        # [ZU KONSERVATIV] a ist in Lignum die seitliche Holzueberdeckung der Schrauben am AUSGANGSquerschnitt; der
+        # Abbrand ist ueber t bereits in den Formeln enthalten. Hier wird a aus b_w_red (Restquerschnitt) berechnet ->
+        # Abbrand wird doppelt abgezogen.
+        # VORSCHLAG: a = (section.b_w - 0.03)/2 (bzw. Ausgangsbreite des urspruenglichen Querschnitts verwenden).
+        # Achtung: remaining_section erzeugt einen neuen TCC; fuer t>0 muss die Ausgangsbreite mitgegeben werden.
+        # [FEHLT] Voraussetzung A.4.6: Waermestrom von unten nur vernachlaessigbar, wenn untere Holzueberdeckung
+        # b >= a + 20 mm (am Ausgangsquerschnitt: h_w - Schraubenlaenge im Holz >= a + 20 mm). Sonst k_mod,fi kleiner.
+        # Hinweis: fuer die Tragfaehigkeit der Fuge gilt eine andere Tabelle (A48-1), siehe fire_minimizer.
+
         # Reduce the connector stiffness if screws are used as connectors
         k_modFi = 1 # Modification factor for connector stiffness according to Lignum 3.1, Table 46-1
-        if section.connector_type.name != "kerve":
+        if section.connector_type.name != "kerve": #für alle Verbinder ausser Kerven
             a = (b_w_red - 0.03)/2 #Assume connectors use 3cm of timber width (A46-1) Lignum 3.1
             a_mm = a * 1000 # convert to mm to correctly use the formula from Lignum 3.1, Table 46-1
             if a_mm<=0.6*t: k_modFi = 0.0001 #prevent division by zero 
@@ -2036,6 +2191,10 @@ class TCC(SupStrucTCC):
             elif a_mm<= t+24: k_modFi = (a_mm*0.8-0.6*t+1.8)/(0.2*t+21)
             else: k_modFi = 1
         
+        # LIGNUM-3.1-VERGLEICH: [FEHLT] fuer die Biegesteifigkeit darf nur der ueberdrueckte Bereich der Betonplatte
+        # beruecksichtigt werden (A.4.6). Der neue TCC verwendet die volle Plattendicke h_c.
+        # VORSCHLAG: nach dem Erstellen pruefen, ob gamma*a1 >= h_c/2 (Platte ganz ueberdrueckt); sonst h_c iterativ auf
+        # die Druckzonenhoehe reduzieren oder Warnung ausgeben.
         try:
             # reduced connector stiffness
             reduced_connector = copy.deepcopy(section.connector_type)
@@ -2517,7 +2676,11 @@ class Member1D:
         self.qk_zul_gzt = float
         if fire is not None:
             self.fire = fire
-        else: 
+        else:
+            # LIGNUM-3.1-VERGLEICH: [HINWEIS] fuer HBV in Balkenbauweise (b_w < a_ribs) ist nach Lignum 3.1 A.4.5 ein
+            # dreiseitiger Abbrand [1,1,0,1] anzusetzen. Der Default [1,0,0,0] ist dann zu guenstig.
+            # VORSCHLAG: Default abhaengig vom Querschnitt, z.B.
+            #   if section.section_type == "tcc" and section.b_w < section.a_ribs: self.fire = [1, 1, 0, 1]
             self.fire = [1, 0, 0, 0] #default: no fire only on bottom
 
         # calculation of deflections uncracked (plus cracked for concrete sections self.section.section_type[0:2] = rc))
@@ -2555,6 +2718,9 @@ class Member1D:
                 #Not adjusting for installation time
                 #self.w_install = unit_def*self.section.ei1 * (self.q_per / self.section.EI_SLS[1] + (self.q_rare - self.q_per) / self.section.EI_SLS[0])
                 #Adjusting for installation time by substracting the elastic deflection due to permanent loads
+                # REVIEW (Analyse 2026-11-26): im Zweig "brittle" sollte vermutlich q_rare statt q_freq stehen
+                # (vgl. auskommentierte Zeile oben und Zweig fuer andere Querschnitte). So wird w_install unterschaetzt.
+                # VORSCHLAG: (self.q_rare - self.q_per) / self.section.EI_SLS[0]
                 self.w_install = unit_def*self.section.ei1 * (self.q_per / self.section.EI_SLS[1] - self.q_per / self.section.EI_SLS[0] + (self.q_freq - self.q_per) / self.section.EI_SLS[0])
 
         self.w_use = unit_def * (self.q_freq - self.gk)
